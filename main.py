@@ -9,9 +9,10 @@
 #    * State machine:  IDLE -> RUNNING -> PAUSED -> FINISHED  (+ reset to IDLE)
 #    * 3 buttons:      UP / DOWN  (tap = +/-1 min, hold = accelerating scroll)
 #                      START      (start / pause / resume / reset)
-#    * Always-static display (it never scrolls), two formats:
+#    * Always-static time display, two formats:
 #                      >= 60 min  ->  "H:MM:SS"
 #                      <  60 min  ->  "MM:SS"
+#      (text messages CAN scroll - they sit on top, see show_message())
 #    * Intensity-based blink  (the display is dimmed, never fully dark)
 #    * Brightness pulse on start/resume, dim-drop on pause, fade-in on boot
 #    * "BITTI" (Turkish for "FINISHED") shown when the countdown reaches zero
@@ -34,6 +35,8 @@ from luma.core.interface.serial import spi, noop     # SPI connection helpers
 from luma.core.render import canvas                  # lets us draw onto the matrix
 from gpiozero import Button                           # easy debounced GPIO buttons
 
+import text_display as txt                            # the bitmap font + scroller
+
 # Optional local-network remote control (lets the Android app drive the clock).
 # remote_control.py has NO hardware deps; the guard means main.py still runs as a
 # hardware-only timer even if that file is removed.
@@ -41,6 +44,14 @@ try:
     import remote_control as rc
 except ImportError:
     rc = None
+
+# Optional automations: preset countdown sequences (Pomodoro, intervals, ...)
+# the app can start. Same deal - no hardware deps, and the clock runs fine
+# without the file.
+try:
+    from automations import Automations
+except ImportError:
+    Automations = None
 
 
 # =============================================================================
@@ -100,118 +111,8 @@ ENABLE_REMOTE = True       # serve the HTTP control API on the local Wi-Fi netwo
 REMOTE_HOST   = "0.0.0.0"  # 0.0.0.0 = listen on every interface (so the phone can reach it)
 REMOTE_PORT   = 8080       # the app connects to http://<this-pi-ip>:8080
 
-
-# =============================================================================
-#  TINY BITMAP FONT
-# -----------------------------------------------------------------------------
-#  Each glyph is 7 pixel-rows tall. A "#" is a lit LED, a "." is off.
-#  Digits are 4 columns wide and the colon is 2 columns wide, which keeps the
-#  widest string we ever show ("H:MM:SS", e.g. "4:30:00") at 30 px - it fits in
-#  the 32 px display with a 1 px gap between characters.
-#  We only need digits, a colon, and the letters B, I, T (for "BITTI").
-# =============================================================================
-GLYPH_HEIGHT = 7
-
-GLYPHS = {
-    "0": [".##.",
-          "#..#",
-          "#..#",
-          "#..#",
-          "#..#",
-          "#..#",
-          ".##."],
-    "1": [".#..",
-          "##..",
-          ".#..",
-          ".#..",
-          ".#..",
-          ".#..",
-          "###."],
-    "2": [".##.",
-          "#..#",
-          "...#",
-          "..#.",
-          ".#..",
-          "#...",
-          "####"],
-    "3": ["###.",
-          "...#",
-          "...#",
-          ".##.",
-          "...#",
-          "...#",
-          "###."],
-    "4": ["#..#",
-          "#..#",
-          "#..#",
-          "####",
-          "...#",
-          "...#",
-          "...#"],
-    "5": ["####",
-          "#...",
-          "#...",
-          "###.",
-          "...#",
-          "...#",
-          "###."],
-    "6": [".##.",
-          "#...",
-          "#...",
-          "###.",
-          "#..#",
-          "#..#",
-          ".##."],
-    "7": ["####",
-          "...#",
-          "..#.",
-          "..#.",
-          ".#..",
-          ".#..",
-          ".#.."],
-    "8": [".##.",
-          "#..#",
-          "#..#",
-          ".##.",
-          "#..#",
-          "#..#",
-          ".##."],
-    "9": [".##.",
-          "#..#",
-          "#..#",
-          ".###",
-          "...#",
-          "...#",
-          ".##."],
-    ":": ["..",
-          "##",
-          "##",
-          "..",
-          "##",
-          "##",
-          ".."],
-    "B": ["###.",
-          "#..#",
-          "#..#",
-          "###.",
-          "#..#",
-          "#..#",
-          "###."],
-    "I": ["###",
-          ".#.",
-          ".#.",
-          ".#.",
-          ".#.",
-          ".#.",
-          "###"],
-    "T": ["###",
-          ".#.",
-          ".#.",
-          ".#.",
-          ".#.",
-          ".#.",
-          ".#."],
-}
+# ----- Automations (preset countdown sequences the app can start) ------------
+ENABLE_AUTOMATIONS = True  # load the presets in automations/ and serve their API
 
 
 # =============================================================================
@@ -299,12 +200,13 @@ class HoldButton:
 #  the Arduino beta so the two are easy to compare side by side.
 # =============================================================================
 class ExactHour:
-    def __init__(self, device, btn_up, btn_down, btn_start, control=None):
-        self.device    = device
-        self.btn_up    = btn_up
-        self.btn_down  = btn_down
-        self.btn_start = btn_start
-        self.control   = control         # RemoteControl bridge, or None if disabled
+    def __init__(self, device, btn_up, btn_down, btn_start, control=None, automation=None):
+        self.device     = device
+        self.btn_up     = btn_up
+        self.btn_down   = btn_down
+        self.btn_start  = btn_start
+        self.control    = control        # RemoteControl bridge, or None if disabled
+        self.automation = automation     # Automations runner, or None if disabled
 
         # --- timer state ---
         self.state   = "IDLE"            # IDLE / RUNNING / PAUSED / FINISHED
@@ -323,6 +225,10 @@ class ExactHour:
         self.pulse_step = 0
         self.pulse_up   = True
         self.pulse_time = 0.0
+
+        # --- text overlay (a message sitting on top of the clock) ---
+        self.message  = None             # a text_display.Message, or None
+        self._msg_x   = None             # last offset drawn, so we redraw on change
 
         # Fires the one-time cue when we first drop below 60 minutes.
         self.crossed_sub_minute = False
@@ -346,24 +252,24 @@ class ExactHour:
         level = max(0, min(15, int(level)))
         self.device.contrast(level * 16)
 
-    def render(self, message, gap=1):
-        """Draw `message` static and horizontally centred on the matrix."""
-        # First measure the total pixel width so we can centre it.
-        width = sum(len(GLYPHS[ch][0]) for ch in message) + gap * (len(message) - 1)
-        x0 = max(0, (self.device.width - width) // 2)
-        y0 = (self.device.height - GLYPH_HEIGHT) // 2
+    def blit(self, lit, x_offset):
+        """Draw a set of glyph pixels with its left edge at `x_offset`, clipped
+        to the display (so a scrolling message can hang off either side).
 
-        # canvas() gives us a drawing surface; leaving the block flushes it to
-        # the LEDs. We only call this when the content actually changes.
+        canvas() gives us a drawing surface; leaving the block flushes it to the
+        LEDs. We only call this when what's on screen actually changes."""
+        y0 = (self.device.height - txt.GLYPH_HEIGHT) // 2
         with canvas(self.device) as draw:
-            x = x0
-            for ch in message:
-                rows = GLYPHS[ch]
-                for row_index, row in enumerate(rows):
-                    for col_index, pixel in enumerate(row):
-                        if pixel == "#":
-                            draw.point((x + col_index, y0 + row_index), fill="white")
-                x += len(rows[0]) + gap     # advance past this glyph + the gap
+            for x, y in lit:
+                px = x + x_offset
+                if 0 <= px < self.device.width:
+                    draw.point((px, y0 + y), fill="white")
+
+    def render(self, message, gap=1):
+        """Draw `message` still and horizontally centred on the matrix."""
+        message = txt.clean(message)
+        x0 = max(0, (self.device.width - txt.width(message, gap)) // 2)
+        self.blit(txt.pixels(message, gap), x0)
 
     def time_text(self):
         """Build the time string in the correct format for the current value."""
@@ -374,10 +280,53 @@ class ExactHour:
         return "{:02d}:{:02d}".format(self.minutes, self.seconds)
 
     def show_time(self):
+        if self.message is not None:
+            return                       # a message owns the display right now
         self.render(self.time_text())
 
     def show_bitti(self):
+        if self.message is not None:
+            return
         self.render("BITTI")
+
+    def redraw(self):
+        """Put whatever the clock should be showing back on the display."""
+        if self.state == "FINISHED":
+            self.show_bitti()
+        else:
+            self.show_time()
+
+    # ----- text overlay -------------------------------------------------------
+    #  A message sits ON TOP of the clock: the countdown carries on underneath
+    #  and the time reappears the moment the message is done. That way showing
+    #  text can never disturb the timing.
+
+    def show_message(self, text, mode="auto", speed=None, repeat=None, hold=None):
+        """Put text on the display. Empty text just clears whatever is up."""
+        self.message = None
+        self._msg_x  = None
+        msg = txt.Message(text, self.device.width, mode, speed, repeat, hold)
+        if msg.blank():
+            self.redraw()                # nothing to show - back to the clock
+            self.reset_blink()
+            return
+        self.message = msg
+        self.set_intensity(INTENSITY_NORMAL)
+
+    def handle_message(self):
+        """Run every loop: slide the message along, and hand the display back to
+        the clock once it has had its time."""
+        if self.message is None:
+            return
+        x = self.message.update(time.monotonic())
+        if x is None:                    # the message is over
+            self.message = None
+            self._msg_x  = None
+            self.redraw()
+            self.reset_blink()
+        elif x != self._msg_x:           # only redraw when it has actually moved
+            self._msg_x = x
+            self.blit(self.message.pixels, x)
 
     # ----- pulse animation (non-blocking) ------------------------------------
 
@@ -423,6 +372,8 @@ class ExactHour:
         """Run every loop. Drives the never-fully-dark intensity blink.
         Note: we only change brightness here - the pixels stay drawn, so there
         is no need to redraw the time."""
+        if self.message is not None:
+            return                       # hold a message at a steady brightness
         now = time.monotonic()
         if now < self.blink_phase_end:
             return                       # current phase is still running
@@ -545,6 +496,10 @@ class ExactHour:
     def cmd_reset(self):
         self._reset_to_idle()
 
+    def cmd_text(self, text, mode="auto", speed=None, repeat=None, hold=None):
+        """Show a message on the clock (POST /api/text)."""
+        self.show_message(text, mode, speed, repeat, hold)
+
     def cmd_adjust(self, delta):
         """+/- minutes. adjust() already enforces the 'locked while RUNNING' rule."""
         self.adjust(delta)
@@ -578,6 +533,10 @@ class ExactHour:
             "display": display,
             "max_minutes": MAX_MINUTES,
             "name": "Exact Hour",
+            # The text currently on the display, or None. See automations/
+            # README.md for the shape of "automation".
+            "message": self.message.text if self.message is not None else None,
+            "automation": self.automation.status() if self.automation is not None else None,
         }
 
     def tick(self):
@@ -649,7 +608,7 @@ class ExactHour:
                 #     Guard it so a remote-control fault can never stop the clock.
                 if self.control is not None:
                     try:
-                        rc.pump(self, self.control)
+                        rc.pump(self, self.control, self.automation)
                     except Exception:
                         traceback.print_exc(file=sys.stderr)
 
@@ -671,10 +630,18 @@ class ExactHour:
                 # 4) blink engine
                 self.handle_blink()
 
-                # 5) countdown tick
+                # 5) slide any text overlay along / hand the display back
+                self.handle_message()
+
+                # 6) countdown tick
                 self.tick()
 
-                # 6) breathe - keep CPU usage low
+                # 7) if an automation is running, move it on to its next
+                #    countdown once the current one has finished
+                if self.automation is not None:
+                    self.automation.tick(self)
+
+                # 8) breathe - keep CPU usage low
                 time.sleep(LOOP_SLEEP)
         except KeyboardInterrupt:
             pass                         # Ctrl-C is the normal way to quit
@@ -699,13 +666,21 @@ def main():
     btn_down  = HoldButton(PIN_DOWN)
     btn_start = HoldButton(PIN_START)
 
+    # Load the automation presets (automations/*.json). A broken preset is
+    # skipped and reported here - it never stops the clock from starting.
+    automation = None
+    if ENABLE_AUTOMATIONS and Automations is not None:
+        automation = Automations(max_minutes=MAX_MINUTES)
+        for problem in automation.problems:
+            print("Skipped automation preset {}".format(problem))
+
     # Optionally bring up the local-network remote control for the Android app.
     # If it can't start (e.g. port in use), we log it and run hardware-only.
     control = None
     if ENABLE_REMOTE and rc is not None:
         try:
             control = rc.RemoteControl()
-            control.start_server(REMOTE_HOST, REMOTE_PORT)
+            control.start_server(REMOTE_HOST, REMOTE_PORT, automations=automation)
             print("Exact Hour remote control is live at http://{}:{}".format(
                 rc.local_ip(), REMOTE_PORT))
             print("Type that address into the Exact Hour Android app.")
@@ -714,7 +689,8 @@ def main():
             control = None
 
     # Build the timer and run it.
-    app = ExactHour(device, btn_up, btn_down, btn_start, control=control)
+    app = ExactHour(device, btn_up, btn_down, btn_start,
+                    control=control, automation=automation)
     app.run()
 
 

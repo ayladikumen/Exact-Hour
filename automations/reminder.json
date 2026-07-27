@@ -1,0 +1,13 @@
+{
+  "id": "reminder",
+  "name": "Reminder",
+  "description": "The same countdown over and over - stand up, drink water, check the oven.",
+  "params": [
+    {"name": "every", "label": "Every N minutes", "default": 20, "min": 1, "max": 270},
+    {"name": "times", "label": "How many times", "default": 6, "min": 1, "max": 50}
+  ],
+  "repeat": "times",
+  "steps": [
+    {"label": "Reminder", "minutes": "every"}
+  ]
+}

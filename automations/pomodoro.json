@@ -1,0 +1,15 @@
+{
+  "id": "pomodoro",
+  "name": "Pomodoro",
+  "description": "Work, then a short break, repeated. The classic focus cycle - use it for studying and deep work.",
+  "params": [
+    {"name": "work", "label": "Work minutes", "default": 25, "min": 1, "max": 270},
+    {"name": "rest", "label": "Break minutes", "default": 5, "min": 1, "max": 60},
+    {"name": "rounds", "label": "Rounds", "default": 4, "min": 1, "max": 12}
+  ],
+  "repeat": "rounds",
+  "steps": [
+    {"label": "Work", "text": "WORK", "minutes": "work"},
+    {"label": "Break", "text": "BREAK", "minutes": "rest"}
+  ]
+}
