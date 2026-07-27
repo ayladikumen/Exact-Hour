@@ -1,0 +1,15 @@
+{
+  "id": "intervals",
+  "name": "Intervals",
+  "description": "Short bursts of work with a rest between them - training, drills, stretching, breathing.",
+  "params": [
+    {"name": "work", "label": "Work seconds", "default": 30, "min": 5, "max": 600},
+    {"name": "rest", "label": "Rest seconds", "default": 15, "min": 5, "max": 600},
+    {"name": "rounds", "label": "Rounds", "default": 8, "min": 1, "max": 30}
+  ],
+  "repeat": "rounds",
+  "steps": [
+    {"label": "Work", "seconds": "work"},
+    {"label": "Rest", "seconds": "rest"}
+  ]
+}

@@ -21,6 +21,8 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import remote_control as rc
+from automations import Automations
+from text_display import Message
 
 START_MINUTES = 5
 MAX_MINUTES   = 270
@@ -30,11 +32,13 @@ class DemoTimer:
     """Same command surface as main.py's ExactHour, but pure in-memory and it
     ticks down on its own so the browser shows a real countdown."""
 
-    def __init__(self):
-        self.state   = "IDLE"
-        self.minutes = START_MINUTES
-        self.seconds = 0
-        self._anchor = 0.0          # monotonic time the next tick is measured from
+    def __init__(self, automation=None):
+        self.state      = "IDLE"
+        self.minutes    = START_MINUTES
+        self.seconds    = 0
+        self._anchor    = 0.0       # monotonic time the next tick is measured from
+        self.automation = automation
+        self.message    = None      # text overlay, mirrors ExactHour
 
     # --- the command surface remote_control.apply_command() calls ---
     def cmd_toggle(self):
@@ -79,6 +83,12 @@ class DemoTimer:
         self.minutes = max(0, min(MAX_MINUTES, minutes))
         self.seconds = max(0, min(59, seconds))
 
+    def cmd_text(self, text, mode="auto", speed=None, repeat=None, hold=None):
+        """Same text overlay as the real clock - the demo just has no LEDs to
+        draw it on, so it keeps the Message and lets it expire on schedule."""
+        msg = Message(text, 32, mode, speed, repeat, hold)
+        self.message = None if msg.blank() else msg
+
     def _run(self):
         self.state   = "RUNNING"
         self._anchor = time.monotonic()
@@ -90,6 +100,8 @@ class DemoTimer:
 
     def tick(self):
         """Drift-free 1-second countdown, mirroring ExactHour.tick()."""
+        if self.message is not None and self.message.update(time.monotonic()) is None:
+            self.message = None          # the message has had its time
         if self.state != "RUNNING":
             return
         now = time.monotonic()
@@ -119,23 +131,28 @@ class DemoTimer:
             "display": "BITTI" if self.state == "FINISHED" else self._time_text(),
             "max_minutes": MAX_MINUTES,
             "name": "Exact Hour (demo)",
+            "message": self.message.text if self.message is not None else None,
+            "automation": self.automation.status() if self.automation is not None else None,
         }
 
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8731
 
-    timer   = DemoTimer()
-    control = rc.RemoteControl()
+    automation = Automations(max_minutes=MAX_MINUTES)
+    timer      = DemoTimer(automation)
+    control    = rc.RemoteControl()
     control.publish(timer.status_dict())
 
     stop = threading.Event()
 
     def loop():
-        # Plays the role of main.py's run() loop: tick the clock, pump commands.
+        # Plays the role of main.py's run() loop: tick the clock, advance any
+        # running automation, pump commands.
         while not stop.is_set():
             timer.tick()
-            rc.pump(timer, control)
+            automation.tick(timer)
+            rc.pump(timer, control, automation)
             time.sleep(0.02)
 
     threading.Thread(target=loop, daemon=True).start()
@@ -145,7 +162,7 @@ def main():
     lan_ip = rc.local_ip()
     for candidate in (port, port + 1, port + 2):
         try:
-            control.start_server(host="0.0.0.0", port=candidate)
+            control.start_server(host="0.0.0.0", port=candidate, automations=automation)
             port = candidate
             break
         except OSError:

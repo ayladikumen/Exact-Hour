@@ -24,6 +24,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import remote_control as rc
+from text_display import Message
 
 
 # ----- defaults mirrored from main.py ----------------------------------------
@@ -40,6 +41,7 @@ class FakeTimer:
         self.state   = "IDLE"
         self.minutes = START_MINUTES
         self.seconds = 0
+        self.message = None          # text overlay, mirrors ExactHour
 
     # --- the command surface remote_control.apply_command() calls ---
     def cmd_toggle(self):
@@ -84,6 +86,10 @@ class FakeTimer:
         self.minutes = max(0, min(MAX_MINUTES, minutes))
         self.seconds = max(0, min(59, seconds))
 
+    def cmd_text(self, text, mode="auto", speed=None, repeat=None, hold=None):
+        msg = Message(text, 32, mode, speed, repeat, hold)
+        self.message = None if msg.blank() else msg
+
     def _reset(self):
         self.state   = "IDLE"
         self.minutes = START_MINUTES
@@ -103,6 +109,7 @@ class FakeTimer:
             "display": "BITTI" if self.state == "FINISHED" else self._time_text(),
             "max_minutes": MAX_MINUTES,
             "name": "Exact Hour",
+            "message": self.message.text if self.message is not None else None,
         }
 
 
@@ -217,6 +224,16 @@ def main():
     _, s = post("/api/start")
     check("start endpoint from idle -> RUNNING", s.get("state") == "RUNNING", s)
 
+    # 7c) text on the display
+    _, s = post("/api/text", {"text": "Merhaba dünya!", "mode": "scroll", "speed": 20})
+    check("POST /api/text shows text (folded to the font)",
+          s.get("message") == "MERHABA DUNYA!", s)
+    _, s = post("/api/text", {"text": ""})
+    check("empty text clears the message", s.get("message") is None, s)
+    _, s = post("/api/text", {"text": "OK", "speed": "fast", "hold": None})
+    check("nonsense options fall back to defaults", s.get("message") == "OK", s)
+    post("/api/text", {"text": ""})
+
     # 7b) the built-in web remote is served at GET /
     req = urllib.request.Request(BASE + "/")
     with urllib.request.urlopen(req, timeout=3) as r:
@@ -232,6 +249,13 @@ def main():
     check("unknown GET -> 404", code == 404, f"got {code}")
     code, _ = post("/api/nope")
     check("unknown POST -> 404", code == 404, f"got {code}")
+
+    # 8b) this server was started without an automations library, so those
+    #     routes must not exist (see dev/test_automations.py for the real ones)
+    code, _ = get("/api/automations")
+    check("automations GET -> 404 when disabled", code == 404, f"got {code}")
+    code, _ = post("/api/automations/run", {"template": "pomodoro"})
+    check("automations POST -> 404 when disabled", code == 404, f"got {code}")
 
     # 9) malformed body doesn't crash, just no-ops the value
     post("/api/reset")

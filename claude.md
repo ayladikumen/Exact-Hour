@@ -239,61 +239,127 @@ rule as the buttons. Status JSON:
 
 ---
 
-## 9. Voice Assistant Layer (`voice/` on the Pi + `pc_brain/` on the PC)
+## 9. Voice Assistant Layer — REMOVED (was `voice/` on the Pi + `pc_brain/` on the PC)
+
+A voice front-end (Pi-side Vosk STT, PC-side Ollama router, swappable
+home/timer action backends, triggered by double-pressing START) was built and
+working (M1/M2/M4 milestones passed their test suites). It has been **removed
+from the working tree** to keep the project scoped to Release 1: clock +
+Android app + the fixed 6-endpoint remote-control API (`/api/status`,
+`/api/toggle`, `/api/start`, `/api/pause`, `/api/resume`, `/api/reset`,
+`/api/adjust`, `/api/set`) — no more, no less. `main.py` no longer imports
+`voice`, has no `ENABLE_VOICE`/`BRAIN_URL`/double-press logic, and START is a
+plain single tap again, same as `git log` commit `9452b7e` before voice landed.
+
+The code isn't gone — it's recoverable from git history (commit `284e644`,
+"Add voice assistant...", and everything after it up to the removal) if voice
+is revisited later. See `## 6. Future Work` for the product vision this layer
+fulfils.
+
+---
+
+## 10. Automations (`automations.py` + `automations/`)
 
 ### What it is
 
-A voice front-end whose **first feature is home automation** ("turn on the
-light"), expandable later. Design split (per the user): the **Pi does
-speech-to-text only — no AI**; the **AI/intent lives on the main PC** (Ollama);
-**actions go through a swappable backend** (Google Assistant "for now").
+An **automation is a sequence of countdowns** — Pomodoro is "25 min, then 5 min,
+×4". That is the entire vocabulary, because it is everything a countdown clock
+can actually do. Each one is a `.json` **preset** in `automations/`.
+
+### Why presets and not uploaded code (the important bit)
+
+The plan is for the phone app to hold a small LLM that turns *"help me focus for
+two hours"* into an automation. Small models get things wrong, so they are never
+allowed to write code or invent behaviour. All a model may do is:
 
 ```
-[Pi] mic --Vosk STT--> text  --POST /command-->  [PC] brain_server
-        ^ double-press START                        router (rules first,
-                                                     Ollama fallback) -> backend
-                                       home -> mock | google_assistant
-                                       timer-> mock | exact_hour (reuses the clock API)
+pick a template id   +   fill in its numbers
 ```
 
-### Trigger (no new hardware)
-
-The middle **START** button: single press = start/pause/resume/reset (unchanged);
-**double press = talk to the AI**, in ANY state. Implemented in
-`ExactHour.handle_start_button()` — a single tap is deferred up to
-`DOUBLE_PRESS_WINDOW` (~0.40 s) so a 2nd tap can be read as a double-press.
-`ENABLE_VOICE=True` by default, but voice is only *active* if the listener
-actually starts (mic + model present); if not, `self.listener` stays `None`, the
-buffering is skipped, and START acts instantly — identical to the plain clock.
+Presets are **data, never code** — the clock reads numbers out of a template it
+already trusts and executes nothing it was sent. Every request is validated
+against the preset's own `min`/`max`, and a refusal comes back as a sentence
+worth showing the user (or feeding back to the model for a retry). Only I add or
+remove presets; the app just syncs the folder up to the clock.
 
 ### Files
 
-- **`voice/`** (Pi, optional/guarded like `rc`): `listener.py` (`VoiceListener` —
-  daemon thread; `request_listen()` sets an Event; records → Vosk →
-  `post_command()` POSTs to the brain). vosk/sounddevice imported lazily so
-  `import voice` works without them. `setup_voice.sh` downloads the ~50 MB
-  `vosk-model-small-en-us-0.15` into the gitignored `voice/models/`.
-- **`main.py`** — CHANGED additively + guarded: `try: import voice`; config knobs
-  `ENABLE_VOICE`/`BRAIN_URL`/`VOICE_MODEL_PATH`/`DOUBLE_PRESS_WINDOW`; listener
-  built/started in `main()`; `handle_start_button()` replaces the raw
-  `btn_start.tapped()` call in `run()`.
-- **`pc_brain/`** (PC, **stdlib-only**, no pip deps): `router.py` (rule fast-path
-  ported from the `release-2-ai` `assistant.py` + home-device rules; `Intent` has
-  a `domain`), `ollama_client.py` (LLM fallback via `/api/chat`, `format:json`,
-  only on unsure commands), `brain.py` (route → dispatch), `brain_server.py`
-  (`POST /command`), `actions/{base,mock,exact_hour,google_assistant}.py`,
-  `config.py` + `config.example.json` (→ gitignored `config.json`).
+- `automations.py` — **NEW.** Stdlib-only (no hardware deps, same rule as
+  `remote_control.py`). `check_template()` validates; `Automations` holds the
+  library (`reload`/`catalog`/`save`) and the runner (`run`/`stop`/`tick`/`status`).
+- `automations/*.json` — the presets: `timer`, `pomodoro`, `intervals`,
+  `reminder`, `stretch`. `automations/README.md` documents the format, the API,
+  and the **exact LLM prompt contract** the app should use.
+- A step may carry optional `text`, shown for ~2 s as the step starts (Pomodoro
+  says WORK / BREAK; `stretch` names each move). A step with no `text` clears
+  the display, so every step begins from a known screen.
+- `dev/test_automations.py` — **NEW.** Runner + validation + HTTP, no hardware.
+  **49/49 pass.** `dev/demo_server.py` serves the automations too, so the app's
+  chat can be built against a real ticking clock with no Pi.
+
+### How it runs (threading is unchanged)
+
+`Automations.tick(timer)` is called once per main-loop iteration, on the **main
+thread**, right after `self.tick()`. It watches the timer's own state machine:
+on `FINISHED` it holds for `STEP_GAP_S` (2 s, so "BITTI" is actually seen), then
+resets → sets → starts the next step. The last step just leaves BITTI up. If the
+timer goes `IDLE` mid-sequence the automation cancels — pressing **RESET** is the
+manual escape hatch; pause/resume simply makes it wait. Run/stop/upload arrive
+through the **same command bus** as everything else (`pump(timer, control,
+automations)`), so the HTTP thread still never touches the timer.
+
+### API added
+
+`GET /api/automations` (the preset menu) · `POST /api/automations/run
+{template, params}` · `/stop` · `/upload {template json}`. They 404 unless an
+`Automations` was passed to `start_server()`. `GET /api/status` gains one field:
+
+```json
+"automation": {"running": true, "name": "Pomodoro", "label": "Work",
+               "step": 3, "steps": 8, "error": null}   // null when idle
+```
 
 ### Status
 
-- [x] M1 PC brain + router + mock backend; **`dev/test_voice_router.py` 24/24**,
-      live HTTP smoke OK. `dev/test_voice_listener.py` (Pi→brain contract) **5/5**.
-- [x] M2 `voice/listener.py` + `main.py` double-press trigger written; `py_compile`
-      clean; `import voice` works with no deps. `ENABLE_VOICE` now defaults **True**
-      (degrades to plain clock if mic/model absent). (Mic/Vosk untested — needs the Pi.)
-- [x] M4 `exact_hour` backend done; **`dev/test_voice_actions.py` 8/8** against the
-      real `remote_control` server + `FakeTimer`. Switch `backends.timer` to use it.
-- [ ] On the Pi: add USB mic, run `setup_voice.sh`, set `BRAIN_URL`, confirm
-      double-press → speech → PC action, and the timer never stalls during STT.
-- [ ] M3 Google Assistant backend (assistant-relay; archived/deprecated, ~Mar 2026)
-      written + swappable, but untested end-to-end (needs a live relay + Google Home).
+- [x] Runner, validation, presets, API, tests — **57/57** pass on PC.
+- [x] End-to-end on `dev/demo_server.py`: a 4-step interval automation walks
+      Work 1/4 → Rest 2/4 → Work 3/4 → Rest 4/4 → BITTI on a live clock.
+- [ ] Run on the real Pi.
+- [ ] App side: LLM chat that picks a preset (see `automations/README.md`).
+
+---
+
+## 11. Text on the display (`text_display.py`)
+
+### What it is
+
+The clock can show **any text**, not just digits — still or scrolling. This is
+what makes automation announcements (WORK / BREAK / NECK) possible, and it is
+exposed on its own as `POST /api/text`.
+
+### Files
+
+- `text_display.py` — **NEW.** Stdlib-only, zero hardware deps. Owns **the font**
+  (moved out of `main.py`, which lost ~110 lines) and the **scroller**. The
+  digits and colon are byte-for-byte the ones the clock always used, so the time
+  looks unchanged; A–Z, punctuation and Turkish folding (`İ`→`I`) are new.
+  `Message.update(now)` returns just an **x offset** — no drawing — which is why
+  scrolling is testable on a PC.
+- `dev/test_text.py` — **NEW.** Renders the 32×7 display into a block of text and
+  checks the glyphs and the scroll maths by looking at it. **34/34 pass.**
+- `main.py` — `render()` split into `blit(pixels, x)` + centring; a message
+  overlay (`show_message`/`handle_message`) added to the loop.
+
+### The overlay model (why it can't break the clock)
+
+A message sits **on top of** the timer: the countdown keeps running underneath
+and the time reappears the instant the message is done. `show_time()` /
+`show_bitti()` simply return while a message is up, and the blink engine holds
+still so text stays at a steady brightness. So text can never disturb timing —
+the worst it can do is hide the digits for a couple of seconds.
+
+`POST /api/text {text, mode, speed, repeat, hold}` — `mode` is `static` /
+`scroll` / `auto` (still if it fits in 32 px, else scroll). Every option is
+**clamped, never rejected**: nonsense falls back to a default, because a
+message that draws slightly wrong beats an error the user can't see. Empty text
+clears. `GET /api/status` gains `"message"`.

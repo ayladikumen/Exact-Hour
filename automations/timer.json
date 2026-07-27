@@ -1,0 +1,13 @@
+{
+  "id": "timer",
+  "name": "Timer",
+  "description": "One plain countdown. Use this when the user just wants a single timer.",
+  "params": [
+    {"name": "minutes", "label": "Minutes", "default": 10, "min": 0, "max": 270},
+    {"name": "seconds", "label": "Seconds", "default": 0, "min": 0, "max": 59}
+  ],
+  "repeat": 1,
+  "steps": [
+    {"label": "Timer", "minutes": "minutes", "seconds": "seconds"}
+  ]
+}

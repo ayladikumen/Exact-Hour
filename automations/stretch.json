@@ -1,0 +1,17 @@
+{
+  "id": "stretch",
+  "name": "Stretch",
+  "description": "A short guided stretch - the clock names each move, then counts it down. Good for a desk break.",
+  "params": [
+    {"name": "hold", "label": "Seconds per stretch", "default": 30, "min": 10, "max": 120},
+    {"name": "rounds", "label": "Times through", "default": 1, "min": 1, "max": 5}
+  ],
+  "repeat": "rounds",
+  "steps": [
+    {"label": "Neck", "text": "NECK", "seconds": "hold"},
+    {"label": "Arms", "text": "ARMS", "seconds": "hold"},
+    {"label": "Back", "text": "BACK", "seconds": "hold"},
+    {"label": "Hips", "text": "HIPS", "seconds": "hold"},
+    {"label": "Legs", "text": "LEGS", "seconds": "hold"}
+  ]
+}

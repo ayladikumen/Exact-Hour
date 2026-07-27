@@ -129,11 +129,14 @@ class RemoteControl:
 
     # ----- server lifecycle ---------------------------------------------------
 
-    def start_server(self, host="0.0.0.0", port=8080):
-        """Start the HTTP server in a daemon thread. Returns the server object."""
+    def start_server(self, host="0.0.0.0", port=8080, automations=None):
+        """Start the HTTP server in a daemon thread. Returns the server object.
+        `automations` is the optional Automations preset library; without it the
+        /api/automations* routes simply 404."""
         control = self
         index = _load_index()        # optional built-in web remote (web_remote.html)
-        self._httpd = _QuietThreadingHTTPServer((host, port), _make_handler(control, index))
+        self._httpd = _QuietThreadingHTTPServer((host, port),
+                                                _make_handler(control, index, automations))
         self._http_thread = threading.Thread(target=self._httpd.serve_forever,
                                              name="exact-hour-http", daemon=True)
         self._http_thread.start()
@@ -159,11 +162,16 @@ class RemoteControl:
 # -----------------------------------------------------------------------------
 #  The timer object only needs these methods:
 #     cmd_toggle(), cmd_start(), cmd_pause(), cmd_resume(), cmd_reset(),
-#     cmd_adjust(delta_minutes), cmd_set(minutes, seconds), status_dict()
+#     cmd_adjust(delta_minutes), cmd_set(minutes, seconds), status_dict(),
+#     cmd_text(text, mode, speed, repeat, hold)
 #  Both main.py's ExactHour and the test's FakeTimer implement them, so this
 #  one function drives both.
+#
+#  Returns None normally (the caller then replies with a status snapshot), or a
+#  dict when the command has its own answer to give - only /automations/upload
+#  does, since "did my template save?" is not a question about the timer.
 # =============================================================================
-def apply_command(timer, cmd):
+def apply_command(timer, cmd, automations=None):
     a = cmd.action
     if a == "toggle":
         timer.cmd_toggle()
@@ -180,17 +188,31 @@ def apply_command(timer, cmd):
     elif a == "set":
         v = cmd.value or {}
         timer.cmd_set(int(v.get("minutes", 0)), int(v.get("seconds", 0)))
+    elif a == "text":
+        # Options are passed straight through - text_display.Message clamps
+        # them to sane values, so nothing here can raise.
+        v = cmd.value or {}
+        timer.cmd_text(v.get("text"), v.get("mode", "auto"), v.get("speed"),
+                       v.get("repeat"), v.get("hold"))
+    elif automations is not None:
+        if a == "automation_run":
+            v = cmd.value or {}
+            automations.run(timer, v.get("template"), v.get("params"))
+        elif a == "automation_stop":
+            automations.stop(timer)
+        elif a == "automation_upload":
+            return automations.save(cmd.value or {})
     # unknown actions are silently ignored - the route table below never sends one
 
 
-def pump(timer, control):
+def pump(timer, control, automations=None):
     """Drain queued commands, apply each on THIS (main) thread, hand the fresh
     status back to the waiting HTTP request, then publish the latest snapshot.
     Call this once per iteration of the main loop."""
     for cmd in control.drain():
         try:
-            apply_command(timer, cmd)
-            cmd.result = timer.status_dict()
+            reply = apply_command(timer, cmd, automations)
+            cmd.result = reply if reply is not None else timer.status_dict()
         except Exception:                 # never let a bad request crash the loop
             # Keep the clock running, but don't swallow the cause silently -
             # log it to stderr so a real bug is at least visible in the journal.
@@ -212,6 +234,15 @@ def pump(timer, control):
 #  POST /api/reset             -> reset to the default idle time
 #  POST /api/adjust  {delta}   -> add `delta` minutes (idle/paused only)
 #  POST /api/set     {minutes,seconds} -> set an absolute time (idle/paused only)
+#  POST /api/text    {text,mode,speed,repeat,hold} -> show text over the clock
+#                     (mode: static | scroll | auto; empty text clears it)
+#
+#  Automations (only when an Automations library was passed to start_server;
+#  otherwise these four 404 - see automations/README.md):
+#  GET  /api/automations              -> {"templates": [...]} - the preset menu
+#  POST /api/automations/run    {template, params} -> start a preset
+#  POST /api/automations/stop         -> cancel it and reset the clock
+#  POST /api/automations/upload {template json}    -> save a preset to the clock
 #
 #  Every response is JSON. CORS headers are included so a browser/PWA could also
 #  talk to the clock; they are harmless for the native app.
@@ -224,6 +255,10 @@ _POST_ROUTES = {
     "/api/reset":  "reset",
     "/api/adjust": "adjust",
     "/api/set":    "set",
+    "/api/text":   "text",
+    "/api/automations/run":    "automation_run",
+    "/api/automations/stop":   "automation_stop",
+    "/api/automations/upload": "automation_upload",
 }
 
 
@@ -239,7 +274,7 @@ def _load_index():
         return None
 
 
-def _make_handler(control, index_html=None):
+def _make_handler(control, index_html=None, automations=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -298,6 +333,8 @@ def _make_handler(control, index_html=None):
                     self._send_html(index_html)            # built-in web remote page
                 elif path in ("/api/status", "/api", "/"):
                     self._send(200, control.snapshot())    # JSON status snapshot
+                elif path == "/api/automations" and automations is not None:
+                    self._send(200, {"templates": automations.catalog()})
                 else:
                     self._send(404, {"error": "not found"})
             except Exception:
@@ -306,7 +343,7 @@ def _make_handler(control, index_html=None):
         def do_POST(self):
             try:
                 action = _POST_ROUTES.get(self._path())
-                if action is None:
+                if action is None or (action.startswith("automation") and automations is None):
                     self._send(404, {"error": "not found"})
                     return
 
@@ -323,6 +360,15 @@ def _make_handler(control, index_html=None):
                                  "seconds": int(body.get("seconds", 0))}
                     except (TypeError, ValueError):
                         value = {"minutes": 0, "seconds": 0}
+                elif action == "text":
+                    value = self._read_json()
+                elif action == "automation_run":
+                    # Passed through as-is: automations.py does the validating,
+                    # and its error messages are what the app shows the user.
+                    body = self._read_json()
+                    value = {"template": body.get("template"), "params": body.get("params")}
+                elif action == "automation_upload":
+                    value = self._read_json()
 
                 self._send(200, control.submit(action, value))
             except Exception:
