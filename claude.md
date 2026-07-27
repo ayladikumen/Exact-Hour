@@ -239,61 +239,19 @@ rule as the buttons. Status JSON:
 
 ---
 
-## 9. Voice Assistant Layer (`voice/` on the Pi + `pc_brain/` on the PC)
+## 9. Voice Assistant Layer — REMOVED (was `voice/` on the Pi + `pc_brain/` on the PC)
 
-### What it is
+A voice front-end (Pi-side Vosk STT, PC-side Ollama router, swappable
+home/timer action backends, triggered by double-pressing START) was built and
+working (M1/M2/M4 milestones passed their test suites). It has been **removed
+from the working tree** to keep the project scoped to Release 1: clock +
+Android app + the fixed 6-endpoint remote-control API (`/api/status`,
+`/api/toggle`, `/api/start`, `/api/pause`, `/api/resume`, `/api/reset`,
+`/api/adjust`, `/api/set`) — no more, no less. `main.py` no longer imports
+`voice`, has no `ENABLE_VOICE`/`BRAIN_URL`/double-press logic, and START is a
+plain single tap again, same as `git log` commit `9452b7e` before voice landed.
 
-A voice front-end whose **first feature is home automation** ("turn on the
-light"), expandable later. Design split (per the user): the **Pi does
-speech-to-text only — no AI**; the **AI/intent lives on the main PC** (Ollama);
-**actions go through a swappable backend** (Google Assistant "for now").
-
-```
-[Pi] mic --Vosk STT--> text  --POST /command-->  [PC] brain_server
-        ^ double-press START                        router (rules first,
-                                                     Ollama fallback) -> backend
-                                       home -> mock | google_assistant
-                                       timer-> mock | exact_hour (reuses the clock API)
-```
-
-### Trigger (no new hardware)
-
-The middle **START** button: single press = start/pause/resume/reset (unchanged);
-**double press = talk to the AI**, in ANY state. Implemented in
-`ExactHour.handle_start_button()` — a single tap is deferred up to
-`DOUBLE_PRESS_WINDOW` (~0.40 s) so a 2nd tap can be read as a double-press.
-`ENABLE_VOICE=True` by default, but voice is only *active* if the listener
-actually starts (mic + model present); if not, `self.listener` stays `None`, the
-buffering is skipped, and START acts instantly — identical to the plain clock.
-
-### Files
-
-- **`voice/`** (Pi, optional/guarded like `rc`): `listener.py` (`VoiceListener` —
-  daemon thread; `request_listen()` sets an Event; records → Vosk →
-  `post_command()` POSTs to the brain). vosk/sounddevice imported lazily so
-  `import voice` works without them. `setup_voice.sh` downloads the ~50 MB
-  `vosk-model-small-en-us-0.15` into the gitignored `voice/models/`.
-- **`main.py`** — CHANGED additively + guarded: `try: import voice`; config knobs
-  `ENABLE_VOICE`/`BRAIN_URL`/`VOICE_MODEL_PATH`/`DOUBLE_PRESS_WINDOW`; listener
-  built/started in `main()`; `handle_start_button()` replaces the raw
-  `btn_start.tapped()` call in `run()`.
-- **`pc_brain/`** (PC, **stdlib-only**, no pip deps): `router.py` (rule fast-path
-  ported from the `release-2-ai` `assistant.py` + home-device rules; `Intent` has
-  a `domain`), `ollama_client.py` (LLM fallback via `/api/chat`, `format:json`,
-  only on unsure commands), `brain.py` (route → dispatch), `brain_server.py`
-  (`POST /command`), `actions/{base,mock,exact_hour,google_assistant}.py`,
-  `config.py` + `config.example.json` (→ gitignored `config.json`).
-
-### Status
-
-- [x] M1 PC brain + router + mock backend; **`dev/test_voice_router.py` 24/24**,
-      live HTTP smoke OK. `dev/test_voice_listener.py` (Pi→brain contract) **5/5**.
-- [x] M2 `voice/listener.py` + `main.py` double-press trigger written; `py_compile`
-      clean; `import voice` works with no deps. `ENABLE_VOICE` now defaults **True**
-      (degrades to plain clock if mic/model absent). (Mic/Vosk untested — needs the Pi.)
-- [x] M4 `exact_hour` backend done; **`dev/test_voice_actions.py` 8/8** against the
-      real `remote_control` server + `FakeTimer`. Switch `backends.timer` to use it.
-- [ ] On the Pi: add USB mic, run `setup_voice.sh`, set `BRAIN_URL`, confirm
-      double-press → speech → PC action, and the timer never stalls during STT.
-- [ ] M3 Google Assistant backend (assistant-relay; archived/deprecated, ~Mar 2026)
-      written + swappable, but untested end-to-end (needs a live relay + Google Home).
+The code isn't gone — it's recoverable from git history (commit `284e644`,
+"Add voice assistant...", and everything after it up to the removal) if voice
+is revisited later. See `## 6. Future Work` for the product vision this layer
+fulfils.
