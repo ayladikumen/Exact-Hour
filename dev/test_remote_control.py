@@ -11,6 +11,8 @@
 #  Run:  py dev/test_remote_control.py   (from the repo root)
 # =============================================================================
 
+import http.client
+import io
 import json
 import threading
 import time
@@ -264,6 +266,41 @@ def main():
     with urllib.request.urlopen(req, timeout=3) as r:
         s = json.loads(r.read())
     check("malformed JSON body handled (no change)", s.get("minutes") == START_MINUTES, s)
+
+    # 10) a body we refuse to read must not poison a keep-alive connection.
+    #     We speak HTTP/1.1, so an unread body would be parsed as the NEXT
+    #     request on that socket and every later request on it would be garbage.
+    #     http.client keeps the connection alive, so this is a real regression test.
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
+    oversized = json.dumps({"text": "x" * (rc.MAX_BODY_SIZE + 2000)})
+    conn.request("POST", "/api/text", body=oversized,
+                 headers={"Content-Type": "application/json"})
+    r = conn.getresponse()
+    r.read()
+    check("oversized body still answered", r.status == 200, f"got {r.status}")
+    check("oversized body closes the connection instead of desyncing it",
+          r.will_close, dict(r.getheaders()))
+    conn.close()
+    code, s = get("/api/status")           # the server itself is unharmed
+    check("server healthy after an oversized body", code == 200 and "state" in s, s)
+
+    # 11) an unexpected crash inside a handler must answer 500, not hang the
+    #     client on a connection that never receives anything.
+    original_snapshot = rc.RemoteControl.snapshot
+    original_stderr = sys.stderr
+    rc.RemoteControl.snapshot = lambda self: 1 / 0
+    sys.stderr = io.StringIO()          # the handler prints the traceback on
+    try:                                # purpose; keep it out of the suite output
+        code, _ = get("/api/status")
+        ok = code == 500
+    except Exception as exc:
+        code, ok = repr(exc), False
+    finally:
+        rc.RemoteControl.snapshot = original_snapshot
+        sys.stderr = original_stderr
+    check("a crashing handler replies 500 (never a silent hang)", ok, f"got {code}")
+    code, s = get("/api/status")
+    check("server healthy after a handler crash", code == 200 and "state" in s, s)
 
     stop.set()
     control.stop_server()

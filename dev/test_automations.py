@@ -139,6 +139,25 @@ def test_running():
     runner.tick(timer, now=500.0)
     check("resetting the clock cancels the automation", runner.status() is None)
 
+    # A refusal is worth showing the user, but it must not haunt every later
+    # status forever - a rejected run leaves no steps, so nothing else would
+    # ever clear it.
+    runner.run(timer, "no-such-thing")
+    check("a refusal is reported",
+          "no automation called" in (runner.status() or {}).get("error", ""),
+          runner.status())
+    runner.tick(timer, now=runner._error_at + 5)
+    check("the refusal survives long enough for the app to poll it",
+          runner.status() is not None, runner.status())
+    runner.tick(timer, now=runner._error_at + autom.ERROR_TTL_S + 1)
+    check("a stale refusal expires instead of sticking forever",
+          runner.status() is None, runner.status())
+    runner.run(timer, "no-such-thing")                # refuse again...
+    runner.run(timer, "pomodoro", {})                 # ...then a good run
+    check("a successful run clears the previous refusal",
+          runner.status()["error"] is None, runner.status())
+    runner.stop(timer)
+
     # ...and so does the stop endpoint.
     runner.run(timer, "reminder", {"every": 3, "times": 2})
     runner.stop(timer)

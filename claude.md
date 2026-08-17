@@ -198,7 +198,7 @@ status back to the waiting request, and publishes the latest snapshot for
   Holds `RemoteControl` (queue + snapshot + server), `Command`, `apply_command()`,
   `pump()`, and `local_ip()`.
 - `test_remote_control.py` — **NEW.** Spins up the real server against a
-  `FakeTimer` and asserts the whole API. **20/20 pass** with `py test_remote_control.py`
+  `FakeTimer` and asserts the whole API. **31/31 pass** with `py dev/test_remote_control.py`
   (runnable on the PC — this is the part validated without hardware).
 - `main.py` — **CHANGED, additively + guarded.** New `cmd_*` methods + `status_dict()`
   on `ExactHour` (thin wrappers over the existing button logic, so app and buttons
@@ -230,7 +230,7 @@ rule as the buttons. Status JSON:
 
 ### Status
 
-- [x] `remote_control.py` + `test_remote_control.py` written; **20/20 tests pass** on PC.
+- [x] `remote_control.py` + `test_remote_control.py` written; **31/31 tests pass** on PC.
 - [x] `main.py` wired up (guarded, additive); `py_compile` clean.
 - [x] Android app written; XML validated, code reviewed (no SDK on this machine to
       produce an APK — builds in Android Studio).
@@ -294,7 +294,7 @@ remove presets; the app just syncs the folder up to the clock.
   says WORK / BREAK; `stretch` names each move). A step with no `text` clears
   the display, so every step begins from a known screen.
 - `dev/test_automations.py` — **NEW.** Runner + validation + HTTP, no hardware.
-  **49/49 pass.** `dev/demo_server.py` serves the automations too, so the app's
+  **61/61 pass.** `dev/demo_server.py` serves the automations too, so the app's
   chat can be built against a real ticking clock with no Pi.
 
 ### How it runs (threading is unchanged)
@@ -321,7 +321,7 @@ automations)`), so the HTTP thread still never touches the timer.
 
 ### Status
 
-- [x] Runner, validation, presets, API, tests — **57/57** pass on PC.
+- [x] Runner, validation, presets, API, tests — **61/61** pass on PC.
 - [x] End-to-end on `dev/demo_server.py`: a 4-step interval automation walks
       Work 1/4 → Rest 2/4 → Work 3/4 → Rest 4/4 → BITTI on a live clock.
 - [ ] Run on the real Pi.

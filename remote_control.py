@@ -279,10 +279,20 @@ def _make_handler(control, index_html=None, automations=None):
         protocol_version = "HTTP/1.1"
 
         # ---- helpers --------------------------------------------------------
+        #  _replied guards the last-resort 500 in do_GET/do_POST: once we have
+        #  started writing a response we must not write a second one on top of it.
+        _replied = False
+
         def _send(self, code, payload):
             try:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
+                body = json.dumps(payload).encode("utf-8")   # may raise: nothing
+                self.send_response(code)                     # is on the wire yet
+                self._replied = True
+                if self.close_connection:
+                    # Something upstream (usually a body we refused to read)
+                    # decided this connection can't be reused. Say so, so the
+                    # client retires it cleanly instead of meeting a dead socket.
+                    self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Access-Control-Allow-Origin", "*")
@@ -294,6 +304,7 @@ def _make_handler(control, index_html=None, automations=None):
         def _send_html(self, body):
             try:
                 self.send_response(200)
+                self._replied = True
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -301,33 +312,102 @@ def _make_handler(control, index_html=None, automations=None):
             except OSError:
                 pass
 
+        def _drop_body(self):
+            """Give up on reading this request's body, and close the connection.
+
+            Why closing is not optional: we speak HTTP/1.1, so the socket is
+            KEPT ALIVE and reused for the next request. A body we never read
+            stays sitting in that socket, so the next request would start
+            reading in the middle of it - and every request after that would be
+            garbage. Closing is the cure: the client just opens a fresh
+            connection, which costs nothing on a LAN.
+
+            Returns {} so callers can simply `return self._drop_body()`."""
+            self.close_connection = True
+            return {}
+
         def _read_json(self):
+            """Read this request's JSON body and return it as a dict.
+            Anything unreadable comes back as {}, and the caller falls back to
+            its defaults - a slightly wrong action beats an error nobody sees."""
             try:
                 length = int(self.headers.get("Content-Length", 0) or 0)
             except ValueError:
-                return {}
-            # Ignore non-positive or oversized bodies (a bogus huge Content-Length
-            # would otherwise block self.rfile.read waiting for bytes that never come).
-            if length <= 0 or length > MAX_BODY_SIZE:
-                return {}
+                return self._drop_body()          # unparseable length
+            if length < 0:
+                return self._drop_body()          # nonsense length
+            if length == 0:
+                return {}                         # genuinely no body - nothing to drain
+            if length > MAX_BODY_SIZE:
+                # Reading it would mean waiting on bytes a broken (or hostile)
+                # client may never actually send, so we don't read it at all.
+                return self._drop_body()          # too big to read, so don't
             try:
                 raw = self.rfile.read(length)
             except OSError:
-                return {}       # client disconnected mid-body
+                return self._drop_body()          # client disconnected mid-body
+            if len(raw) != length:
+                return self._drop_body()          # truncated - the rest never arrived
             try:
                 data = json.loads(raw or b"{}")
                 return data if isinstance(data, dict) else {}
             except (ValueError, TypeError):
+                # The body WAS fully read, so the connection is still in step -
+                # only its contents were nonsense. Keep the connection alive.
                 return {}
+
+        def _fail_500(self):
+            """Last resort when a verb raised something we didn't expect. Without
+            this the client gets NO reply at all on a keep-alive connection and
+            just sits there until its own timeout - a silent hang instead of a
+            visible error. Skipped if a reply already went out (we'd be writing a
+            second response on top of the first)."""
+            if self._replied:
+                self.close_connection = True     # half-sent reply - don't reuse it
+                return
+            self._send(500, {"error": "internal error"})
 
         def _path(self):
             return self.path.split("?", 1)[0].rstrip("/") or "/"
+
+        def _value_for(self, action):
+            """Turn this request's JSON body into the `value` that `action`
+            expects (see apply_command). Most actions are plain verbs with no
+            body at all and get None.
+
+            Numbers that don't parse become 0 rather than an error: a stray tap
+            in the app should nudge the clock, never shout at the user."""
+            if action == "adjust":
+                try:
+                    return int(self._read_json().get("delta", 0))
+                except (TypeError, ValueError):
+                    return 0
+
+            if action == "set":
+                body = self._read_json()
+                try:
+                    return {"minutes": int(body.get("minutes", 0)),
+                            "seconds": int(body.get("seconds", 0))}
+                except (TypeError, ValueError):
+                    return {"minutes": 0, "seconds": 0}
+
+            if action == "automation_run":
+                body = self._read_json()
+                return {"template": body.get("template"), "params": body.get("params")}
+
+            if action in ("text", "automation_upload"):
+                # Passed through as-is: text_display.py and automations.py do
+                # the checking, and their messages are what the app shows.
+                return self._read_json()
+
+            return None
 
         # ---- verbs ----------------------------------------------------------
         #  Each verb is wrapped so a malformed request or a dropped connection
         #  only ends that one request - it never tears down the handler thread.
         def do_GET(self):
-            try:
+            self._replied = False       # one handler instance serves a whole
+            try:                        # keep-alive connection - reset per request
                 path = self._path()
                 if path == "/" and index_html is not None:
                     self._send_html(index_html)            # built-in web remote page
@@ -339,40 +419,22 @@ def _make_handler(control, index_html=None, automations=None):
                     self._send(404, {"error": "not found"})
             except Exception:
                 traceback.print_exc(file=sys.stderr)
+                self._fail_500()
 
         def do_POST(self):
+            self._replied = False       # see do_GET
             try:
                 action = _POST_ROUTES.get(self._path())
                 if action is None or (action.startswith("automation") and automations is None):
                     self._send(404, {"error": "not found"})
                     return
 
-                value = None
-                if action == "adjust":
-                    try:
-                        value = int(self._read_json().get("delta", 0))
-                    except (TypeError, ValueError):
-                        value = 0
-                elif action == "set":
-                    body = self._read_json()
-                    try:
-                        value = {"minutes": int(body.get("minutes", 0)),
-                                 "seconds": int(body.get("seconds", 0))}
-                    except (TypeError, ValueError):
-                        value = {"minutes": 0, "seconds": 0}
-                elif action == "text":
-                    value = self._read_json()
-                elif action == "automation_run":
-                    # Passed through as-is: automations.py does the validating,
-                    # and its error messages are what the app shows the user.
-                    body = self._read_json()
-                    value = {"template": body.get("template"), "params": body.get("params")}
-                elif action == "automation_upload":
-                    value = self._read_json()
-
-                self._send(200, control.submit(action, value))
+                # Read the body (if this action has one), hand the command to
+                # the main loop, and reply with the status it comes back with.
+                self._send(200, control.submit(action, self._value_for(action)))
             except Exception:
                 traceback.print_exc(file=sys.stderr)
+                self._fail_500()
 
         def do_OPTIONS(self):
             try:

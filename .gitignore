@@ -7,3 +7,6 @@ __pycache__/
 venv/
 .venv/
 
+# Local Claude Code settings (machine-specific; may hold API keys)
+.claude/settings.local.json
+

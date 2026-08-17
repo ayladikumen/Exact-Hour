@@ -29,19 +29,26 @@ Returns the current status snapshot. No body.
   "display": "5:00",
   "max_minutes": 270,
   "name": "Exact Hour",
-  "automation": {
-    "running": false,
-    "name": null,
-    "label": null,
-    "step": null,
-    "steps": null,
-    "error": null
-  },
+  "automation": null,
   "message": null
 }
 ```
 
-- `automation` is `null`-ish/idle when no `Automations` library is running.
+- `automation` is **`null`** whenever there is nothing to report — no automation
+  running and no recent refusal. Clients must handle the null, not assume an
+  object. While one is running (or has just been refused) it is:
+
+```json
+"automation": {
+  "running": true,       // false when the field is only carrying an "error"
+  "name": "Pomodoro",    // null when not running
+  "label": "Work",       // current step's announcement, null when not running
+  "step": 3,             // 1-based; 0 when not running
+  "steps": 8,            // 0 when not running
+  "error": null          // why a run was refused; expires ~30 s after it is set
+}
+```
+
 - `message` is non-null while a `POST /api/text` overlay is showing.
 
 ## Timer control
