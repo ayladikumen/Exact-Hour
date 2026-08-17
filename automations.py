@@ -37,6 +37,9 @@ MAX_STEPS  = 200      # expanded steps per run - stops a "repeat: 99999" templat
 STEP_GAP_S = 2.0      # hold on "BITTI" between steps so each finish is visible
 MAX_TEXT   = 120      # characters in a step's announcement (text_display.MAX_CHARS)
 TEXT_HOLD_S = 2.0     # how long a step's announcement sits on the display
+ERROR_TTL_S = 30.0    # how long a refusal stays in status() before it expires -
+                      # long enough for the app to poll and show it, short enough
+                      # that it doesn't haunt every later status forever
 
 # Templates live next to this file, in automations/.
 DEFAULT_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "automations")
@@ -169,6 +172,7 @@ class Automations:
         self._index       = 0
         self._name        = None
         self._error       = None
+        self._error_at    = None    # when that error was recorded (see ERROR_TTL_S)
         self._finished_at = None    # when the current step hit BITTI
 
         self.problems = self.reload()
@@ -231,6 +235,8 @@ class Automations:
         """Start an automation on the clock. Returns True, or False with the
         reason left in status()["error"] - this is where a small LLM's mistakes
         are caught and turned into something the user can read."""
+        self._error    = None        # every attempt starts from a clean slate, so
+        self._error_at = None        # a retry never shows the PREVIOUS refusal
         with self._lock:
             tpl = self._templates.get(template_id)
         if tpl is None:
@@ -240,7 +246,6 @@ class Automations:
         except ValueError as exc:
             return self._fail(str(exc))
 
-        self._error       = None
         self._name        = tpl["name"]
         self._steps       = steps
         self._index       = 0
@@ -254,6 +259,7 @@ class Automations:
         self._index       = 0
         self._name        = None
         self._error       = None
+        self._error_at    = None
         self._finished_at = None
         timer.cmd_reset()
 
@@ -261,9 +267,17 @@ class Automations:
         """Called once per main-loop iteration. Moves on to the next countdown
         when the current one finishes, and gives up if the user resets the
         clock by hand (that is the manual escape hatch)."""
+        now = time.monotonic() if now is None else now
+
+        # Let an old refusal go. A rejected run leaves no steps, so this has to
+        # happen BEFORE the early return below - otherwise the message would sit
+        # in every /api/status reply for the rest of the day.
+        if self._error_at is not None and now - self._error_at >= ERROR_TTL_S:
+            self._error    = None
+            self._error_at = None
+
         if not self._steps:
             return
-        now = time.monotonic() if now is None else now
 
         if timer.state == "FINISHED":
             if self._finished_at is None:
@@ -302,7 +316,8 @@ class Automations:
     def _fail(self, message):
         """Record why a request was refused. A bad request never disturbs an
         automation that is already running."""
-        self._error = message
+        self._error    = message
+        self._error_at = time.monotonic()
         return False
 
     def _start_step(self, timer):
